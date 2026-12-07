@@ -73,6 +73,7 @@ export default function FinalPage() {
         <div className="page-actions">
           <Button variant="secondary" onClick={() => nav(`/contract/${cid}/compare`)}>版本对照</Button>
           <Button variant="secondary" onClick={() => nav(`/contract/${cid}/inbox`)}>收件箱</Button>
+          <Button variant="secondary" onClick={() => nav(`/contract/${cid}/signing`)}>✍️ 签署办理</Button>
           {isInternal && status !== 'finalized' && (
             <Button variant="success" disabled={!r.ready || busy} onClick={finalize}>{busy ? '定稿中…' : r.ready ? '🔒 确认定稿' : '等待双方同稿接受'}</Button>
           )}

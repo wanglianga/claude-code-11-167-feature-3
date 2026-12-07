@@ -138,6 +138,20 @@ export const ROLE_LABEL: Record<string, string> = {
   legal: '法务',
   approver: '业务批准人',
   counterparty: '对方模拟账号',
+  signer: '授权签署人',
+  entity_admin: '主体管理员',
+}
+
+export const SIGN_STATUS_LABEL: Record<string, string> = {
+  open: '签署中',
+  completed: '签署齐备/已归档',
+  cancelled: '已取消',
+  blocked: '停归档·交主体核查',
+}
+
+export const ORG_MODE_LABEL: Record<string, string> = {
+  joint: '追加签署本（同一文件顺序追加）',
+  separate: '独立同文副本（各人各签一份）',
 }
 
 export const RISK_LABEL: Record<string, string> = { high: '高风险', medium: '中风险', low: '低风险' }

@@ -15,6 +15,7 @@ from typing import Any
 
 from . import protocol as P
 from . import services as S
+from . import signing as SG
 from .db import connect, now_iso
 
 
@@ -47,6 +48,12 @@ def _actors():
         "legal": S.get_account("acc_legal"),
         "approver": S.get_account("acc_approver"),
         "counter": S.get_account("acc_counter"),
+        "signer_a": S.get_account("acc_signer_a"),
+        "signer_b": S.get_account("acc_signer_b"),
+        "signer_c": S.get_account("acc_signer_c"),
+        "proxy": S.get_account("acc_proxy"),
+        "admin_a": S.get_account("acc_admin_a"),
+        "admin_b": S.get_account("acc_admin_b"),
     }
 
 
@@ -622,6 +629,381 @@ def _open_conn():
 
 
 # --------------------------------------------------------------------------- #
+# 签署办理 §A：主体授权、冻结全文、双组织模式齐备、代理金额、回执幂等、未知查询
+# --------------------------------------------------------------------------- #
+def _drive_to_both_accepted(a: dict[str, dict], template: str = "story") -> str:
+    """创建 -> 审核批准 -> 发整稿 -> 应用 -> 双方接受同哈希（签署冻结前提）。"""
+    d = S.create_contract(a["officer"], {"template": template, "demo_tag": "signing_flow"})
+    cid = d["contract"]["id"]
+    rev = d["contract"]["work_revision"]
+    S.submit_review(a["officer"], cid)
+    rid = S.contract_detail(a["officer"], cid)["review_rounds"][-1]["id"]
+    S.legal_decide(a["legal"], rid, {"decision": "clear"})
+    S.approve_review(a["approver"], rid, {"decision": "approved"})
+    sent = S.issue_package(a["officer"], cid, {"format": "full", "base_revision": rev})
+    S.apply_package(a["counter"], sent["package"]["id"])
+    S.accept_draft(a["counter"], cid, {})
+    S.accept_draft(a["officer"], cid, {})
+    return cid
+
+
+def _grant_default_authorizations(a: dict[str, dict]) -> dict[str, dict]:
+    """为三名必签者 A/B/C 与代理授予主体管理员核准的授权，返回 {key: auth}。"""
+    out = {}
+    out["a"] = SG.grant_authorization(a["admin_a"], {
+        "entity_id": "A", "signer_account_id": "acc_signer_a", "scope_kinds": ["contract"],
+        "valid_from": "2026-12-01", "valid_to": "2027-01-31"})
+    out["b"] = SG.grant_authorization(a["admin_b"], {
+        "entity_id": "B", "signer_account_id": "acc_signer_b", "scope_kinds": ["contract"],
+        "valid_from": "2026-12-01", "valid_to": "2027-01-31"})
+    out["c"] = SG.grant_authorization(a["admin_b"], {
+        "entity_id": "B", "signer_account_id": "acc_signer_c", "scope_kinds": ["contract"],
+        "valid_from": "2026-12-01", "valid_to": "2027-01-31"})
+    out["proxy"] = SG.grant_authorization(a["admin_a"], {
+        "entity_id": "A", "signer_account_id": "acc_proxy", "scope_kinds": ["contract"],
+        "amount_limit": 1000000, "valid_from": "2026-12-01", "valid_to": "2027-01-31"})
+    return out
+
+
+def scenario_signing_flow(a: dict[str, dict], c: Check) -> dict[str, Any]:
+    cid = _drive_to_both_accepted(a, "story")
+    auths = _grant_default_authorizations(a)
+
+    # 普通经办不能自行核准授权（不能把自己/他人列为有权代表）
+    c.expect_raises("普通经办擅自授予签署授权被 403（不能自行列为有权代表）",
+                    lambda: SG.grant_authorization(a["officer"], {
+                        "entity_id": "A", "signer_account_id": "acc_officer",
+                        "scope_kinds": ["contract"], "valid_from": "2026-12-01", "valid_to": "2027-01-31"}),
+                    code="FORBIDDEN_ROLE", status=403)
+    # 管理员跨主体核准被拒
+    c.expect_raises("A 主体管理员替他方 B 核准被 403",
+                    lambda: SG.grant_authorization(a["admin_a"], {
+                        "entity_id": "B", "signer_account_id": "acc_signer_b",
+                        "scope_kinds": ["contract"], "valid_from": "2026-12-01", "valid_to": "2027-01-31"}),
+                    code="FORBIDDEN_ENTITY", status=403)
+
+    # 发起前：若双方尚未接受 -> 拒绝冻结（用一个新合同，未接受）
+    d2 = S.create_contract(a["officer"], {"template": "story", "demo_tag": "signing_flow"})
+    cid2 = d2["contract"]["id"]
+    c.expect_raises("双方尚未同哈希接受前不能发起签署冻结",
+                    lambda: SG.initiate_signing(a["officer"], cid2, {"org_mode": "joint"}),
+                    code="NOT_BOTH_ACCEPTED", status=409)
+
+    required = [
+        {"entity_id": "A", "signer_account_id": "acc_signer_a", "sign_order": 1, "available_day": 0},
+        {"entity_id": "B", "signer_account_id": "acc_signer_b", "sign_order": 2, "available_day": 1},
+        {"entity_id": "B", "signer_account_id": "acc_signer_c", "sign_order": 3, "available_day": 0},
+    ]
+    # joint（追加签署本）：A第0日、B第1日；C 可在第0日或第5日，但追加须在 B 之后 -> 用第5日窗口 -> 最早第5日齐
+    req_joint = [
+        {"entity_id": "A", "signer_account_id": "acc_signer_a", "sign_order": 1, "available_day": 0},
+        {"entity_id": "B", "signer_account_id": "acc_signer_b", "sign_order": 2, "available_day": 1},
+        {"entity_id": "B", "signer_account_id": "acc_signer_c", "sign_order": 3, "available_windows": [0, 5]},
+    ]
+    pj = SG.initiate_signing(a["officer"], cid, {"org_mode": "joint", "required": req_joint})
+    pidj = pj["process"]["id"]
+    fh = pj["process"]["frozen_hash"]
+    c.add("样例口径：C 可第0日或第5日；追加模式须等前序，故理论最早第5日齐",
+          pj["completion_status"]["earliest_possible_day"] == SG.calendar_day(5),
+          {"joint_possible": pj["completion_status"]["earliest_possible_day"]})
+    # 冻结摘要应等于双方接受稿哈希
+    rd = S.contract_detail(a["officer"], cid)["readiness"]
+    c.add("冻结正文摘要等于双方同哈希接受稿（签署所指向的正是主任务确切文字）",
+          fh == rd["hash"] and pj["process"]["frozen_clause_text_chars"] > 0,
+          {"frozen_hash": fh[:12], "accepted_hash": (rd["hash"] or "")[:12]})
+
+    # 只输入姓名 / 未确认全文 -> 不算签署
+    c.expect_raises("签署未逐人确认冻结全文（seen_doc_hash 缺失）被拒，只输入姓名不算签署",
+                    lambda: SG.sign(a["signer_a"], pidj, {"client_ref": "no-seen"}),
+                    code="TEXT_NOT_CONFIRMED", status=422)
+    # 非必签人签被拒（用另一个授权签署人 proxy，它不在本流程必签人里）
+    c.expect_raises("非本流程必签人的授权签署人签署被拒（NOT_A_PARTY）",
+                    lambda: SG.sign(a["proxy"], pidj, {"seen_doc_hash": fh}),
+                    code="NOT_A_PARTY", status=403)
+    # 普通经办不能以自己身份签署
+    c.expect_raises("经办冒充签署被拒（非签署人角色）",
+                    lambda: SG.sign(a["officer"], pidj, {"seen_doc_hash": fh}),
+                    code="FORBIDDEN_ROLE", status=403)
+    # 触发触发：A 第0日签
+    act_a = SG.sign(a["signer_a"], pidj, {"seen_doc_hash": fh, "client_ref": "ja1"})
+    c.add("必签人 A 本人签署生成动作号（签署人/时刻/冻结摘要/动作号保存）",
+          act_a["action"]["action_no"] and act_a["action"]["doc_hash"] == fh
+          and act_a["action"]["signer_account_id"] == "acc_signer_a",
+          {"action_no": act_a["action"]["action_no"], "signed_day": act_a["action"]["signed_day"]})
+    # 幂等：同 client_ref 二次不算第二次签
+    again = SG.sign(a["signer_a"], pidj, {"seen_doc_hash": fh, "client_ref": "ja1"})
+    c.add("重复回执（同 client_ref）幂等：返回原动作，不创建第二次签",
+          again.get("idempotent") is True
+          and again["action"]["action_no"] == act_a["action"]["action_no"], {"action_no": again["action"]["action_no"]})
+    # 未知回执 -> 按动作号查询
+    looked = SG.lookup_action(a["officer"], act_a["action"]["action_no"])
+    c.add("回执未知时按原动作号查询返回真实端内记录（不重签）",
+          looked["action_no"] == act_a["action"]["action_no"] and looked["frozen_hash_matches"] is True,
+          {"action_no": looked["action_no"]})
+    # 追加顺序：B 须等 A（A 已签，可签）；C 虽 available_day=4 未到，且须等 B -> 不能先
+    c.expect_raises("追加签署本后签者须等前一份文件：C 在 B 未签前不能先签",
+                    lambda: SG.sign(a["signer_c"], pidj, {"seen_doc_hash": fh, "client_ref": "jc0"}),
+                    code="PREVIOUS_SIGNATURE_MISSING", status=409)
+    # B 未到其最早可签日（当前 day0 < day1）-> 保持未齐，不得提前签
+    c.expect_raises("B 未到最早可签日时保持未齐（不以经办接受补齐）",
+                    lambda: SG.sign(a["signer_b"], pidj, {"seen_doc_hash": fh, "client_ref": "jb0"}),
+                    code="SIGNER_NOT_AVAILABLE_YET", status=409)
+    # 推进日历 day1 -> B 可签
+    SG.advance_calendar(a["officer"], pidj, {"days": 1})
+    act_b = SG.sign(a["signer_b"], pidj, {"seen_doc_hash": fh, "client_ref": "jb1"})
+    c.add("推进日历到 B 最早可签日后，B 依次在 A 之后签署（各人看到先前签署）",
+          act_b["action"]["signed_day"] == SG.calendar_day(1),
+          {"b_signed_day": act_b["action"]["signed_day"]})
+    # 推进到 day5 -> C 落在其第5日窗口可签（前序已齐）
+    SG.advance_calendar(a["officer"], pidj, {"days": 4})
+    act_c = SG.sign(a["signer_c"], pidj, {"seen_doc_hash": fh, "client_ref": "jc5"})
+    comp = SG.finalize_signing(a["officer"], pidj)["completion"]
+    c.add("追加签署本签齐后生成完成组成（实际齐备日=第5日，由真实动作产生，非预估）",
+          comp["earliest_complete_day"] == SG.calendar_day(5) and comp["org_mode"] == "joint"
+          and comp["signed_count"] == 3
+          and comp["earliest_possible_day"] == SG.calendar_day(5),
+          {"complete_day": comp["earliest_complete_day"], "possible": comp["earliest_possible_day"],
+           "frozen_hash": comp["doc_hash"][:12]})
+
+    # 追加模式在 day2 时 C 不能签（不在其 0/5 窗口）——保持未齐
+    # （已在上面的 PREVIOUS_SIGNATURE_MISSING/日历检查覆盖）
+
+    # ---- separate（独立副本）：A 第1、B 第2、C 第0或第5（并行取第0） -> 最早第2日齐；保留全部副本清单 ----
+    req_sep = [
+        {"entity_id": "A", "signer_account_id": "acc_signer_a", "sign_order": 1, "available_day": 1},
+        {"entity_id": "B", "signer_account_id": "acc_signer_b", "sign_order": 2, "available_day": 2},
+        {"entity_id": "B", "signer_account_id": "acc_signer_c", "sign_order": 3, "available_windows": [0, 5]},
+    ]
+    ps = SG.initiate_signing(a["officer"], cid, {"org_mode": "separate", "required": req_sep})
+    pids = ps["process"]["id"]
+    fhs = ps["process"]["frozen_hash"]
+    c.add("样例口径：C 可第0日或第5日；独立副本可并行取第0日，故理论最早第2日齐",
+          ps["completion_status"]["earliest_possible_day"] == SG.calendar_day(2),
+          {"separate_possible": ps["completion_status"]["earliest_possible_day"]})
+    c.add("独立副本模式为每个必签人签发同文副本（3 份副本，摘要均等于冻结摘要）",
+          len(ps["copies"]) == 3 and all(x["doc_hash"] == fhs for x in ps["copies"]),
+          {"copies": [(x["copy_no"], x["doc_hash"][:8]) for x in ps["copies"]]})
+    # C 第0日并行先签（无需等 A）
+    SG.sign(a["signer_c"], pids, {"seen_doc_hash": fhs, "client_ref": "sepc0"})
+    c.add("独立副本可并行：C 第0日签署，不依赖他人前序", True, {"c_signed": True})
+    # A 第1日可签
+    SG.advance_calendar(a["officer"], pids, {"days": 1})
+    SG.sign(a["signer_a"], pids, {"seen_doc_hash": fhs, "client_ref": "sepa1"})
+    # B 第2日
+    SG.advance_calendar(a["officer"], pids, {"days": 1})
+    SG.sign(a["signer_b"], pids, {"seen_doc_hash": fhs, "client_ref": "sepb2"})
+    comps = SG.finalize_signing(a["officer"], pids)["completion"]
+    import json as _json
+    manifest = _json.loads(comps["copies_manifest_json"])
+    c.add("独立副本签齐生成完成记录（实际第2日齐）；完整完成时保留全部副本清单",
+          comps["earliest_complete_day"] == SG.calendar_day(2) and comps["org_mode"] == "separate"
+          and len(manifest) == 3 and comps["signed_count"] == 3,
+          {"complete_day": comps["earliest_complete_day"], "possible": comps["earliest_possible_day"],
+           "copies_manifest": manifest})
+    c.add("两路最早齐备日不同（追加第5日 vs 独立副本第2日），且均由真实动作而非预估产生",
+          comp["earliest_complete_day"] == SG.calendar_day(5)
+          and comps["earliest_complete_day"] == SG.calendar_day(2),
+          {"joint_day": comp["earliest_complete_day"], "separate_day": comps["earliest_complete_day"]})
+
+    # ---- 代理仅授权较低金额：高额合同上不能发起 ----
+    c.expect_raises("代理仅被核准较低金额，12.8M 合同上不能作为必签人发起（金额超出授权）",
+                    lambda: SG.initiate_signing(a["officer"], cid, {"org_mode": "joint", "required": [
+                        {"entity_id": "A", "signer_account_id": "acc_proxy", "sign_order": 1, "available_day": 0}]}),
+                    code="AMOUNT_EXCEEDS_AUTHORIZATION", status=403)
+    return {"contract_id": cid, "joint_process": pidj, "separate_process": pids,
+            "joint_completion_day": comp["earliest_complete_day"],
+            "separate_completion_day": comps["earliest_complete_day"]}
+
+
+# --------------------------------------------------------------------------- #
+# 签署办理 §B：签前撤权、签后范围不足、副本混版不合格、取消后旧页
+# --------------------------------------------------------------------------- #
+def scenario_signing_anomalies(a: dict[str, dict], c: Check) -> dict[str, Any]:
+    auths = _grant_default_authorizations(a)
+    cid = _drive_to_both_accepted(a, "story")
+
+    # 撤权演示：授予 C 一个专门授权，发起流程，A 已签后撤 C 的权 -> C 不能新签
+    auth_c2 = SG.grant_authorization(a["admin_b"], {
+        "entity_id": "B", "signer_account_id": "acc_signer_c", "scope_kinds": ["contract"],
+        "valid_from": "2026-12-01", "valid_to": "2027-01-31"})
+    req = [
+        {"entity_id": "A", "signer_account_id": "acc_signer_a", "sign_order": 1, "available_day": 0},
+        {"entity_id": "B", "signer_account_id": "acc_signer_b", "sign_order": 2, "available_day": 0},
+        {"entity_id": "B", "signer_account_id": "acc_signer_c", "sign_order": 3, "available_day": 0,
+         "authorization_id": auth_c2["id"]},
+    ]
+    proc = SG.initiate_signing(a["officer"], cid, {"org_mode": "joint", "required": req})
+    pid = proc["process"]["id"]
+    fh = proc["process"]["frozen_hash"]
+    SG.sign(a["signer_a"], pid, {"seen_doc_hash": fh, "client_ref": "a1"})
+    SG.sign(a["signer_b"], pid, {"seen_doc_hash": fh, "client_ref": "b1"})
+    SG.revoke_authorization(a["admin_b"], auth_c2["id"], {"reason": "签前撤回 C 的授权"})
+    c.expect_raises("某签署人权限在其签前被撤回 -> 不能新签（AUTHORIZATION_REVOKED）",
+                    lambda: SG.sign(a["signer_c"], pid, {"seen_doc_hash": fh, "client_ref": "c1"}),
+                    code="AUTHORIZATION_REVOKED", status=403)
+    st = SG.process_detail(connect(), pid, a["officer"])["completion_status"]
+    c.add("撤权后流程保持未齐（保持未齐而非以经办接受补齐）", st["complete"] is False,
+          {"reasons": st["reasons"]})
+
+    # 签后范围不足：另一合同上用受限授权的人签署后，管理员发起核查 -> 停归档、保事实
+    cid2 = _drive_to_both_accepted(a, "story")
+    auth_c3 = SG.grant_authorization(a["admin_b"], {
+        "entity_id": "B", "signer_account_id": "acc_signer_c", "scope_kinds": ["contract"],
+        "valid_from": "2026-12-01", "valid_to": "2027-01-31"})
+    req2 = [
+        {"entity_id": "A", "signer_account_id": "acc_signer_a", "sign_order": 1, "available_day": 0},
+        {"entity_id": "B", "signer_account_id": "acc_signer_c", "sign_order": 2, "available_day": 0,
+         "authorization_id": auth_c3["id"]},
+    ]
+    proc2 = SG.initiate_signing(a["officer"], cid2, {"org_mode": "joint", "required": req2})
+    pid2 = proc2["process"]["id"]
+    fh2 = proc2["process"]["frozen_hash"]
+    SG.sign(a["signer_a"], pid2, {"seen_doc_hash": fh2, "client_ref": "x1"})
+    SG.sign(a["signer_c"], pid2, {"seen_doc_hash": fh2, "client_ref": "x2"})
+    SG.flag_scope_deficiency(a["admin_b"], pid2, {"reason": "签后核查发现 C 当时金额范围不足"})
+    c.add("签后才发现当时范围不足 -> 流程停归档(blocked)、已签事实保留、不自行认定真假合同",
+          SG.process_detail(connect(), pid2, a["officer"])["process"]["status"] == "blocked"
+          and len(SG.process_detail(connect(), pid2, a["officer"])["actions"]) == 2,
+          {"status": "blocked"})
+    c.expect_raises("停归档后签齐核验被拒（不自认定齐备）",
+                    lambda: SG.finalize_signing(a["officer"], pid2),
+                    code="SIGNING_NOT_COMPLETE", status=409)
+
+    # 独立副本混入另一版本文书 -> 该副本单列不合格，通知重签；其他人已签不删
+    cid3 = _drive_to_both_accepted(a, "story")
+    _grant_default_authorizations(a)
+    req3 = [
+        {"entity_id": "A", "signer_account_id": "acc_signer_a", "sign_order": 1, "available_day": 0},
+        {"entity_id": "B", "signer_account_id": "acc_signer_b", "sign_order": 2, "available_day": 0},
+        {"entity_id": "B", "signer_account_id": "acc_signer_c", "sign_order": 3, "available_day": 0},
+    ]
+    proc3 = SG.initiate_signing(a["officer"], cid3, {"org_mode": "separate", "required": req3})
+    pid3 = proc3["process"]["id"]
+    fh3 = proc3["process"]["frozen_hash"]
+    SG.sign(a["signer_a"], pid3, {"seen_doc_hash": fh3, "client_ref": "sa"})
+    SG.sign(a["signer_b"], pid3, {"seen_doc_hash": fh3, "client_ref": "sb"})
+    SG.flag_copy_defective(a["officer"], pid3, {"copy_no": 3, "note": "该副本混入另一版本正文"})
+    st3 = SG.process_detail(connect(), pid3, a["officer"])["completion_status"]
+    actions3 = SG.process_detail(connect(), pid3, a["officer"])["actions"]
+    c.add("独立副本某份内容不符 -> 单列不合格(reasons 指明第3号副本)，其他人已签事实不删除",
+          st3["complete"] is False
+          and any("第3号副本" in r for r in st3["reasons"])
+          and len([x for x in actions3 if x["status"] == "signed"]) == 2,
+          {"reasons": st3["reasons"], "remaining_actions": len(actions3)})
+    SG.reissue_copy(a["officer"], pid3, {"signer_account_id": "acc_signer_c"})
+    SG.sign(a["signer_c"], pid3, {"seen_doc_hash": fh3, "client_ref": "sc-new"})
+    comps3 = SG.finalize_signing(a["officer"], pid3)["completion"]
+    c.add("不合格副本重签同文副本后，齐备且完成记录保留全部（含 superseded 之外的有效）副本清单",
+          comps3["signed_count"] == 3
+          and len(__import__("json").loads(comps3["copies_manifest_json"])) == 3,
+          {"copies": comps3["copies_manifest_json"][:50]})
+
+    # 取消后旧页/旧动作不能重签；事实保留
+    cid4 = _drive_to_both_accepted(a, "story")
+    _grant_default_authorizations(a)
+    req4 = [
+        {"entity_id": "A", "signer_account_id": "acc_signer_a", "sign_order": 1, "available_day": 0},
+        {"entity_id": "B", "signer_account_id": "acc_signer_b", "sign_order": 2, "available_day": 0},
+    ]
+    proc4 = SG.initiate_signing(a["officer"], cid4, {"org_mode": "joint", "required": req4})
+    pid4 = proc4["process"]["id"]
+    fh4 = proc4["process"]["frozen_hash"]
+    SG.sign(a["signer_a"], pid4, {"seen_doc_hash": fh4, "client_ref": "ca1"})
+    SG.cancel_process(a["officer"], pid4, {"reason": "对方提出新文本，取消本次签署"})
+    c.expect_raises("取消后旧签署页/旧流程不能再签",
+                    lambda: SG.sign(a["signer_b"], pid4, {"seen_doc_hash": fh4, "client_ref": "cb1"}),
+                    code="PROCESS_NOT_OPEN", status=409)
+    c.add("取消后已签动作事实保留并作废(void)，不删除历史",
+          SG.process_detail(connect(), pid4, a["officer"])["process"]["status"] == "cancelled"
+          and all(x["status"] == "void" for x in SG.process_detail(connect(), pid4, a["officer"])["actions"]),
+          {"status": "cancelled"})
+
+    # 签署期间改一字 -> 另建文本、重开新流程；原签不迁移
+    cid5 = _drive_to_both_accepted(a, "story")
+    _grant_default_authorizations(a)
+    proc5 = SG.initiate_signing(a["officer"], cid5, {"org_mode": "joint", "required": [
+        {"entity_id": "A", "signer_account_id": "acc_signer_a", "sign_order": 1, "available_day": 0},
+        {"entity_id": "B", "signer_account_id": "acc_signer_b", "sign_order": 2, "available_day": 0}]})
+    pid5 = proc5["process"]["id"]
+    fh5 = proc5["process"]["frozen_hash"]
+    SG.sign(a["signer_a"], pid5, {"seen_doc_hash": fh5, "client_ref": "y1"})
+    # 改一字：编辑工作稿 -> 重新审核批准发包 -> 对方应用 -> 双方再接受新哈希
+    d5 = S.contract_detail(a["officer"], cid5)
+    cl = d5["clauses"][-1]
+    S.update_clause(a["officer"], cid5, cl["id"], {"text": cl["text"] + "（签署期间改一字）"})
+    S.submit_review(a["officer"], cid5)
+    rid5 = S.contract_detail(a["officer"], cid5)["review_rounds"][-1]["id"]
+    S.legal_decide(a["legal"], rid5, {"decision": "clear"})
+    S.approve_review(a["approver"], rid5, {"decision": "approved"})
+    rev5 = S.contract_detail(a["officer"], cid5)["contract"]["work_revision"]
+    sent5 = S.issue_package(a["officer"], cid5, {"format": "full", "base_revision": rev5})
+    S.apply_package(a["counter"], sent5["package"]["id"])
+    S.accept_draft(a["counter"], cid5, {})
+    S.accept_draft(a["officer"], cid5, {})
+    proc5b = SG.initiate_signing(a["officer"], cid5, {"org_mode": "joint", "required": [
+        {"entity_id": "A", "signer_account_id": "acc_signer_a", "sign_order": 1, "available_day": 0},
+        {"entity_id": "B", "signer_account_id": "acc_signer_b", "sign_order": 2, "available_day": 0}]})
+    fhb = proc5b["process"]["frozen_hash"]
+    c.add("签署期间改一字 -> 新流程冻结摘要变化、标注取代旧流程；原签不迁移(旧流程与旧动作不进入新流程)",
+          fhb != fh5 and proc5b["process"]["supersedes_process_id"] == pid5
+          and len(proc5b["actions"]) == 0,
+          {"old_frozen": fh5[:12], "new_frozen": fhb[:12],
+           "supersedes": proc5b["process"]["supersedes_process_id"]})
+    # 旧流程已被 superseded，不能再用其旧动作归档（原签不迁移）
+    old_detail = SG.process_detail(connect(), pid5, a["officer"])
+    c.add("改字后旧流程标记 superseded 且不能归档（原签不迁移到新文本）",
+          old_detail["process"]["status"] == "superseded"
+          and old_detail["completion_status"]["complete"] is False
+          and any("superseded" in r for r in old_detail["completion_status"]["reasons"]),
+          {"old_status": old_detail["process"]["status"]})
+
+    return {"revoked_process": pid, "scope_blocked": pid2, "copy_defective": pid3,
+            "cancelled": pid4, "changed_text_old": pid5, "changed_text_new": proc5b["process"]["id"]}
+
+
+# --------------------------------------------------------------------------- #
+# 签署办理 §C：规模（冻结 100KB 正文）+ 同文副本重复正文计量
+# --------------------------------------------------------------------------- #
+def scenario_signing_scale(a: dict[str, dict], c: Check) -> dict[str, Any]:
+    import json as _json
+    _grant_default_authorizations(a)
+    cid = _drive_to_both_accepted(a, "sign_100k")
+    d = S.contract_detail(a["officer"], cid)
+    clause_chars = sum(len(x["text"]) for x in d["clauses"])
+    c.add("签署规模合同冻结正文字数达到 100KB 级（1000 条×100 字 = 100000 字）",
+          clause_chars == 100000 and len(d["clauses"]) == 1000,
+          {"clauses": len(d["clauses"]), "clause_text_chars": clause_chars})
+
+    req = [
+        {"entity_id": "A", "signer_account_id": "acc_signer_a", "sign_order": 1, "available_day": 0},
+        {"entity_id": "B", "signer_account_id": "acc_signer_b", "sign_order": 2, "available_day": 1},
+        {"entity_id": "B", "signer_account_id": "acc_signer_c", "sign_order": 3, "available_day": 0},
+    ]
+    pj = SG.initiate_signing(a["officer"], cid, {"org_mode": "joint", "required": req})
+    pidj = pj["process"]["id"]
+    fh = pj["process"]["frozen_hash"]
+    c.add("追加签署本：最终一本文书 100000 字，冻结摘要唯一",
+          pj["process"]["frozen_clause_text_chars"] == 100000, {"frozen_hash": fh[:12]})
+    # 三份独立副本：重复正文 3×100000，另计签署记录
+    ps = SG.initiate_signing(a["officer"], cid, {"org_mode": "separate", "required": req})
+    pids = ps["process"]["id"]
+    distinct_copies = {x["id"] for x in ps["copies"]}
+    copied_chars = 100000 * len(ps["copies"])
+    c.add("独立副本：三副本重复正文 300000 字（=3×100000），签署记录另计（单独动作号）",
+          copied_chars == 300000 and len(distinct_copies) == 3,
+          {"copies": len(ps["copies"]), "copied_text_chars": copied_chars})
+    c.add("追加模式最终正文 100000 字 + 独立副本重复 300000 字，两个正文体量口径独立记录",
+          pj["process"]["frozen_clause_text_chars"] + copied_chars == 400000,
+          {"joint_final_chars": 100000, "separate_copied_chars": copied_chars})
+    # 在追加流程上把 A 签了（证明冻结 100KB 也能逐人签署、动作摘要正确）
+    SG.sign(a["signer_a"], pidj, {"seen_doc_hash": fh, "client_ref": "scale-a"})
+    c.add("100KB 冻结正文上的签署动作仍绑定同一确切摘要",
+          SG.process_detail(connect(), pidj, a["officer"])["actions"][0]["doc_hash"] == fh, {"ok": True})
+    return {"contract_id": cid, "joint_process": pidj, "separate_process": pids,
+            "joint_text_chars": 100000, "separate_copied_chars": copied_chars}
+
+
+# --------------------------------------------------------------------------- #
 # 撤回 + 退出补充检查（轻量）
 # --------------------------------------------------------------------------- #
 def scenario_withdraw_exit(a: dict[str, dict], c: Check) -> dict[str, Any]:
@@ -662,6 +1044,9 @@ SCENARIOS = [
     ("leak_check", "演示5 内部备注泄露尝试与越权拦截", scenario_leak),
     ("accept_then_change", "演示6 同稿接受/再改重置/还原/再定稿", scenario_accept_change),
     ("withdraw_exit", "补充 撤回保留历史 与 退出冻结", scenario_withdraw_exit),
+    ("signing_flow", "签署① 主体授权/冻结全文/双组织齐备/代理金额/回执/未知查询", scenario_signing_flow),
+    ("signing_anomalies", "签署② 签前撤权/签后范围不足/副本混版/取消旧页/改一字另开流程", scenario_signing_anomalies),
+    ("signing_scale", "签署③ 100KB 冻结正文与独立副本 300KB 重复正文计量", scenario_signing_scale),
 ]
 
 

@@ -10,6 +10,9 @@ import Inbox from './pages/Inbox'
 import ComparePage from './pages/Compare'
 import FinalPage from './pages/Final'
 import DemoPage from './pages/Demo'
+import SigningProcess from './pages/SigningProcess'
+import Authorizations from './pages/Authorizations'
+import MySigning from './pages/MySigning'
 import { Spinner } from './components/ui'
 
 function TopBar() {
@@ -17,24 +20,34 @@ function TopBar() {
   const nav = useNavigate()
   if (!account) return null
   const initial = account.display_name.slice(0, 1)
+  const isSigner = account.role === 'signer'
   return (
     <header className="topbar">
       <div className="brand" onClick={() => nav('/')} style={{ cursor: 'pointer' }}>
         <span className="brand-logo">🏗️</span>
         <span>
           建设企业合同条款协商平台
-          <small>稳定条款 · 显式引用 · 双规范文书交换 · 本地模拟</small>
+          <small>稳定条款 · 显式引用 · 双规范文书交换 · 合同签署办理 · 本地模拟</small>
         </span>
       </div>
       <nav className="topnav">
-        <NavLink to="/" end className={({ isActive }) => (isActive ? 'active' : '')}>合同工作台</NavLink>
-        <NavLink to="/demo" className={({ isActive }) => (isActive ? 'active' : '')}>演示与自检</NavLink>
+        {isSigner ? (
+          <NavLink to="/my-signing" className={({ isActive }) => (isActive ? 'active' : '')}>我的待签</NavLink>
+        ) : (
+          <>
+            <NavLink to="/" end className={({ isActive }) => (isActive ? 'active' : '')}>合同工作台</NavLink>
+            {account.role === 'entity_admin' && (
+              <NavLink to="/authorizations" className={({ isActive }) => (isActive ? 'active' : '')}>主体授权</NavLink>
+            )}
+            <NavLink to="/demo" className={({ isActive }) => (isActive ? 'active' : '')}>演示与自检</NavLink>
+          </>
+        )}
       </nav>
       <div className="account-chip">
         <span className="avatar">{initial}</span>
         <span className="acct-meta">
           <span className="acct-name">{account.display_name}</span>
-          <span className="acct-role">{ROLE_LABEL[account.role]} · {account.username}</span>
+          <span className="acct-role">{ROLE_LABEL[account.role]}{account.entity_side ? ` · ${account.entity_side}方` : ''} · {account.username}</span>
         </span>
         <button className="icon-btn" title="切换测试账号 / 退出登录" onClick={() => { logout(); nav('/') }}>切换</button>
       </div>
@@ -59,6 +72,19 @@ function InternalOnly({ children }: { children: React.ReactNode }) {
       </div>
     )
   }
+  if (account?.role === 'signer') {
+    return (
+      <div className="main">
+        <div className="role-notice">
+          <h2>授权签署人请使用「我的待签」</h2>
+          <p className="muted">签署人不能进入内部起草与审核工作区；请到「我的待签」按主体管理员核准的授权逐人确认冻结全文后签署。</p>
+          <div style={{ marginTop: 16 }}>
+            <Button onClick={() => navigate('/my-signing')}>前往我的待签</Button>
+          </div>
+        </div>
+      </div>
+    )
+  }
   return <>{children}</>
 }
 
@@ -71,17 +97,21 @@ export default function App() {
       <TopBar />
       <Routes>
         <Route path="/" element={<Contracts />} />
+        <Route path="/my-signing" element={<MySigning />} />
+        <Route path="/authorizations" element={<Authorizations />} />
+        <Route path="/signing/:pid" element={<SigningProcess />} />
         <Route path="/demo" element={<DemoPage />} />
         <Route path="/contract/:cid/edit" element={<InternalOnly><Editor /></InternalOnly>} />
         <Route path="/contract/:cid/review" element={<InternalOnly><ReviewPage /></InternalOnly>} />
+        <Route path="/contract/:cid/signing" element={<SigningProcess />} />
         <Route path="/contract/:cid/inbox" element={<Inbox />} />
         <Route path="/contract/:cid/compare" element={<ComparePage />} />
         <Route path="/contract/:cid/final" element={<FinalPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
       <div className="footer-note">
-        本平台为课程/评测用本地模拟系统：合同条款与商业约定均为虚构，不推断真实法律效力，不调用电子签服务；
-        数据保存在本机 SQLite。
+        本平台为课程/评测用本地模拟系统：合同条款与商业约定均为虚构，不推断真实法律效力；合同签署由本地模拟签署端完成，
+        不接真实证书、不代用户操作真实签名。数据保存在本机 SQLite。
       </div>
     </div>
   )

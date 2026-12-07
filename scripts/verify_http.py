@@ -91,6 +91,87 @@ def main() -> int:
               dp.get("total_content_text_chars") == 11000 and dp.get("changed_text_total") == 1000,
               str({k: dp.get(k) for k in ("initial_chars", "changed_text_total", "total_content_text_chars")}))
 
+    print("\n== 合同签署办理 HTTP 端到端（主体授权/冻结/逐人签署/回执查询/签齐归档） ==")
+    # 取一张已双方同哈希接受的合同：优先用 accept_then_change 场景产出的定稿前合同，
+    # 否则用种子合同 CT-2026-001（可能未接受）。这里挑列表里 status=ready_to_finalize 的合同。
+    st, lst = call("GET", "/api/contracts", account="acc_officer")
+    ready = next((c for c in lst.get("contracts", []) if c.get("status") == "ready_to_finalize"), None)
+    check("找到一张双方已接受（待定稿）的合同用于签署", ready is not None, str(ready and ready["id"]))
+    if ready:
+        cid = ready["id"]
+        # 主体管理员核准 A/B/C 三名授权签署人
+        st, ra = call("POST", "/api/signing/authorizations", account="acc_admin_a", body={
+            "entity_id": "A", "signer_account_id": "acc_signer_a", "scope_kinds": ["contract"],
+            "valid_from": "2026-12-01", "valid_to": "2027-01-31"})
+        check("主体管理员核准 A 方授权签署人", st == 200 and ra.get("id"), f"status={st}")
+        st, rb = call("POST", "/api/signing/authorizations", account="acc_admin_b", body={
+            "entity_id": "B", "signer_account_id": "acc_signer_b", "scope_kinds": ["contract"],
+            "valid_from": "2026-12-01", "valid_to": "2027-01-31"})
+        st2, rc = call("POST", "/api/signing/authorizations", account="acc_admin_b", body={
+            "entity_id": "B", "signer_account_id": "acc_signer_c", "scope_kinds": ["contract"],
+            "valid_from": "2026-12-01", "valid_to": "2027-01-31"})
+        check("主体管理员核准 B 方两名授权签署人", st == 200 and rb.get("id") and rc.get("id"), f"status={st}")
+        # 经办擅自行使管理员核准 -> 403
+        st, r = call("POST", "/api/signing/authorizations", account="acc_officer", body={
+            "entity_id": "A", "signer_account_id": "acc_officer", "scope_kinds": ["contract"],
+            "valid_from": "2026-12-01", "valid_to": "2027-01-31"})
+        check("经办擅自授权被 403（不能自列有权代表）", st == 403, f"status={st}")
+        # 发起追加签署本
+        st, proc = call("POST", f"/api/contracts/{cid}/signing/processes", account="acc_officer", body={
+            "org_mode": "joint", "required": [
+                {"entity_id": "A", "signer_account_id": "acc_signer_a", "sign_order": 1, "available_day": 0},
+                {"entity_id": "B", "signer_account_id": "acc_signer_b", "sign_order": 2, "available_day": 1},
+                {"entity_id": "B", "signer_account_id": "acc_signer_c", "sign_order": 3, "available_day": 0}]})
+        check("正式发起签署：冻结双方接受稿全文", st == 200 and proc.get("process", {}).get("frozen_hash"),
+              f"status={st}")
+        if st == 200:
+            pid = proc["process"]["id"]
+            fh = proc["process"]["frozen_hash"]
+            # 未确认全文 -> 算不算签署
+            st, r = call("POST", f"/api/signing/processes/{pid}/sign", account="acc_signer_a",
+                         body={"client_ref": "httpx-no-seen"})
+            check("只输入姓名/未确认全文不产生签署（422）", st == 422 and r.get("error", {}).get("code") == "TEXT_NOT_CONFIRMED",
+                  f"status={st}")
+            # A 签署（确认全文）
+            st, r = call("POST", f"/api/signing/processes/{pid}/sign", account="acc_signer_a",
+                         body={"seen_doc_hash": fh, "client_ref": "httpx-a1"})
+            action_no = r.get("action", {}).get("action_no")
+            check("A 逐人确认全文后签署，返回动作号", st == 200 and action_no, f"status={st} action={action_no}")
+            # 重复回执幂等
+            st, r2 = call("POST", f"/api/signing/processes/{pid}/sign", account="acc_signer_a",
+                          body={"seen_doc_hash": fh, "client_ref": "httpx-a1"})
+            check("重复回执同 client_ref 幂等，不创建第二次签",
+                  st == 200 and r2.get("idempotent") is True and r2.get("action", {}).get("action_no") == action_no,
+                  f"idempotent={r2.get('idempotent')}")
+            # 未知回执按动作号查询
+            st, r3 = call("GET", f"/api/signing/actions/{action_no}", account="acc_officer")
+            check("未知回执按原动作号查询到真实端内记录", st == 200 and r3.get("action_no") == action_no
+                  and r3.get("frozen_hash_matches") is True, f"status={st}")
+            # 追加顺序：C 不能先于 B
+            st, r4 = call("POST", f"/api/signing/processes/{pid}/sign", account="acc_signer_c",
+                          body={"seen_doc_hash": fh, "client_ref": "httpx-c0"})
+            check("追加签署本后签者须等前一份文件（C 不能在 B 前签，409）",
+                  st == 409 and r4.get("error", {}).get("code") == "PREVIOUS_SIGNATURE_MISSING", f"status={st}")
+            # 推进日历 -> B 签
+            call("POST", f"/api/signing/processes/{pid}/advance", account="acc_officer", body={"days": 1})
+            st, _ = call("POST", f"/api/signing/processes/{pid}/sign", account="acc_signer_b",
+                         body={"seen_doc_hash": fh, "client_ref": "httpx-b1"})
+            check("推进日历后 B 依次签署", st == 200, f"status={st}")
+            # 推进到 day4 -> C 签
+            call("POST", f"/api/signing/processes/{pid}/advance", account="acc_officer", body={"days": 3})
+            st, _ = call("POST", f"/api/signing/processes/{pid}/sign", account="acc_signer_c",
+                         body={"seen_doc_hash": fh, "client_ref": "httpx-c4"})
+            check("推进到 C 最早可签日后 C 签署", st == 200, f"status={st}")
+            # 签齐核验归档
+            st, comp = call("POST", f"/api/signing/processes/{pid}/finalize", account="acc_officer")
+            check("三人签齐后核验归档，生成完成组成（真实动作日 D+4）",
+                  st == 200 and comp.get("completion", {}).get("earliest_complete_day") == "2026-12-11",
+                  f"status={st} day={comp.get('completion', {}).get('earliest_complete_day')}")
+            # 签署人我的待签
+            st, q = call("GET", "/api/signing/my-queue", account="acc_signer_a")
+            check("签署人「我的待签」可见本人流程", st == 200 and any(x["process_id"] == pid for x in q.get("items", [])),
+                  f"items={len(q.get('items', []))}")
+
     print("\n== 真实 HTTP 外部视角泄露扫描（对方账号） ==")
     st, lst = call("GET", "/api/contracts", account="acc_counter")
     leak_c = next((c for c in lst.get("contracts", []) if c.get("demo_tag") == "leak_check"), None)

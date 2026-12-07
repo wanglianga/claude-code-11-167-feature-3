@@ -1,6 +1,6 @@
 // 前端与后端共享的松散类型（后端返回以 JSON 为准，这里只约束常用字段）
 
-export type Role = 'officer' | 'legal' | 'approver' | 'counterparty'
+export type Role = 'officer' | 'legal' | 'approver' | 'counterparty' | 'signer' | 'entity_admin'
 
 export interface Account {
   id: string
@@ -9,6 +9,7 @@ export interface Account {
   display_name: string
   role: Role
   org: string
+  entity_side?: 'A' | 'B' | null
 }
 
 export interface ContractSummary {
@@ -325,6 +326,155 @@ export interface DocVariable {
   value: string
   unit: string
   source_clause_id?: string | null
+}
+
+// ---------- 签署办理 ----------
+export interface SignAuthorization {
+  id: string
+  entity_id: 'A' | 'B'
+  party_name: string
+  signer_account_id: string
+  signer_name?: string
+  scope_kinds: string[]
+  amount_limit: number | null
+  amount_currency: string
+  valid_from: string
+  valid_to: string
+  granted_by: string
+  granted_by_name?: string
+  status: 'active' | 'revoked' | string
+  note: string
+  created_at: string
+}
+
+export interface SignParty {
+  id: string
+  entity_id: 'A' | 'B'
+  signer_account_id: string
+  display_name: string
+  sign_order: number
+  available_day: number
+  available_windows?: number[] | null
+  authorization_id: string
+  authorization_snapshot: any
+  status: 'required' | 'signed' | 'invalid' | string
+  signature_id: string | null
+  note: string
+}
+
+export interface SignAction {
+  id: string
+  process_id: string
+  contract_id: string
+  party_id: string
+  entity_id: string
+  signer_account_id: string
+  signer_name?: string
+  action_no: string
+  doc_hash: string
+  frozen_text_hash: string
+  sign_seen_doc_hash: string
+  sign_mode: string
+  copy_id: string | null
+  client_ref: string | null
+  signed_at: string
+  signed_day: string
+  appointment_day: string
+  signature_digest: string
+  status: 'signed' | 'void' | string
+  receipt_status: string
+  frozen_hash_matches?: boolean
+}
+
+export interface SignCopy {
+  id: string
+  process_id: string
+  copy_no: number
+  entity_id: string
+  signer_account_id: string
+  doc_hash: string
+  content_ok: number
+  status: string
+  signature_action_no: string | null
+  defect_note: string
+}
+
+export interface SignCompletion {
+  id: string
+  process_id: string
+  contract_id: string
+  org_mode: string
+  doc_hash: string
+  required_count: number
+  signed_count: number
+  completion_digest: string
+  copies_manifest_json: string
+  earliest_complete_day: string
+  earliest_possible_day: string
+  created_at: string
+}
+
+export interface SignProcessDetail {
+  process: {
+    id: string
+    contract_id: string
+    code: string
+    org_mode: 'joint' | 'separate'
+    frozen_hash: string
+    frozen_clause_text_chars: number
+    status: string
+    current_day: number
+    created_at: string
+    opened_at: string | null
+    completed_at: string | null
+    cancelled_at: string | null
+    cancelled_by: string | null
+    cancel_reason: string
+    block_reason: string
+    completion_id: string | null
+    supersedes_process_id: string | null
+    source_snapshot_id: string | null
+  }
+  process_doc: any
+  frozen_text: string
+  attachments: { name: string; sha256: string }[]
+  parties: SignParty[]
+  actions: SignAction[]
+  copies: SignCopy[]
+  completion_status: {
+    complete: boolean
+    reasons: string[]
+    required_count: number
+    signed_count: number
+  }
+  calendar: { current_day: number; current_date: string; base_date: string }
+  me: {
+    account_id: string
+    is_party: boolean
+    party: SignParty | null
+    can_sign_now: boolean
+    block_reason: string
+  }
+  protocol: string
+  completion: SignCompletion | null
+}
+
+export interface SignProcessBrief {
+  id: string
+  code: string
+  org_mode: string
+  status: string
+  frozen_hash: string
+  current_day: number
+  created_at: string
+  completed_at: string | null
+  cancelled_at: string | null
+  required_count: number
+  signed_count: number
+  created_by_name: string
+  supersedes_process_id: string | null
+  source_snapshot_id: string | null
+  block_reason: string
 }
 
 export interface PackageDetail {

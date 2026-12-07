@@ -294,6 +294,16 @@ def contract_detail(actor: dict[str, Any], cid: str) -> dict[str, Any]:
         c = get_contract_row(conn, cid)
         readiness = _readiness(conn, cid)
         tl = timeline(conn, cid, actor)
+        # 授权签署人只能看到签署所需的最少信息；内部私域（法务备注/审核/工作稿）不外露。
+        if actor["role"] == "signer":
+            return {
+                "view": "signer",
+                "contract": {k: c[k] for k in ("id", "code", "title", "party_a", "party_b",
+                                                "status", "created_at", "updated_at")},
+                "readiness": {"ready": readiness["ready"], "hash": readiness["hash"]},
+                "timeline": [],
+                "external_notice": "授权签署人仅可经「我的待签 / 签署办理」查看主体管理员核准的冻结全文并签署；内部起草、法务私域与协商记录不可见。",
+            }
         if actor["role"] == ROLE_COUNTER:
             inbox = conn.execute("SELECT * FROM inbox_state WHERE contract_id=?", (cid,)).fetchone()
             pkgs = [_package_brief(conn, dict(r)) for r in conn.execute(
@@ -376,6 +386,11 @@ def create_contract(actor: dict[str, Any], body: dict[str, Any]) -> dict[str, An
         doc = P.scale_doc(100)
         title = body.get("title") or "百条规模协商合同（100条×100字）"
         party_a, party_b = P.STORY_PARTY_A, P.STORY_PARTY_B
+    elif template == "sign_100k":
+        # 签署办理规模演示：1000 条 × 100 字 = 100,000 字冻结正文（约 100KB 级）。
+        doc = P.scale_doc(1000, prefix="签署规模合同")
+        title = body.get("title") or "签署规模合同（1000条×100字≈100KB）"
+        party_a, party_b = P.STORY_PARTY_A, P.STORY_PARTY_B
     else:
         doc = P.make_doc(title=body.get("title") or "新建设工程合同（空白稿）",
                          party_a=body.get("party_a", P.STORY_PARTY_A),
@@ -429,6 +444,10 @@ def reset_demo_data() -> dict[str, int]:
                                ("final_contracts", "contract_id")):
                 conn.execute(f"DELETE FROM {table} WHERE {col}=?", (cid,))
             conn.execute("DELETE FROM contracts WHERE id=?", (cid,))
+        # 签署办理的演示数据整体重建（授权与流程不按合同号绑定，演示重置时清空以保持幂等）。
+        from . import signing as SG
+        SG.reset_signing_tables(conn)
+        conn.execute("DELETE FROM facts WHERE contract_id='__authorizations__'")
         conn.commit()
         return {"deleted_contracts": len(ids)}
     finally:

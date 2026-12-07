@@ -21,8 +21,11 @@ ROLE_OFFICER = "officer"        # 采购经办（我方起草）
 ROLE_LEGAL = "legal"            # 法务（内部风险/意见私域）
 ROLE_APPROVER = "approver"      # 业务批准人（批准后才能正式回稿）
 ROLE_COUNTER = "counterparty"   # 对方模拟账号（本地收件模拟端）
+ROLE_SIGNER = "signer"          # 授权签署人（只能按主体管理员核准的授权签署）
+ROLE_ENTITY_ADMIN = "entity_admin"  # 主体管理员（核准主体、授权签署人、可签金额事项、起止日、必签人）
 
-INTERNAL_ROLES = {ROLE_OFFICER, ROLE_LEGAL, ROLE_APPROVER}
+# 协商/工作区内部角色（可编辑工作稿、读取私域）；签署角色通过独立的签署办理接口访问。
+INTERNAL_ROLES = {ROLE_OFFICER, ROLE_LEGAL, ROLE_APPROVER, ROLE_ENTITY_ADMIN}
 SIDE_BY_ROLE = {
     ROLE_OFFICER: "A",
     ROLE_LEGAL: "A",
@@ -50,6 +53,37 @@ ACCOUNTS_SEED = [
         "id": "acc_counter", "username": "counterparty", "password": "demo1234",
         "display_name": "陈慕白", "role": ROLE_COUNTER,
         "org": "宏基建设集团有限公司（对方 · 本地模拟收件端）",
+    },
+    # ---- 合同签署办理：授权签署人 / 主体管理员（均为本地模拟账号） ----
+    {
+        "id": "acc_signer_a", "username": "signer_a", "password": "demo1234",
+        "display_name": "林墨", "role": ROLE_SIGNER, "entity_side": "A",
+        "org": "华晟建设发展有限公司（授权签署人 A · 模拟签署端）",
+    },
+    {
+        "id": "acc_signer_b", "username": "signer_b", "password": "demo1234",
+        "display_name": "周衡", "role": ROLE_SIGNER, "entity_side": "B",
+        "org": "宏基建设集团有限公司（授权签署人 B · 模拟签署端）",
+    },
+    {
+        "id": "acc_signer_c", "username": "signer_c", "password": "demo1234",
+        "display_name": "沈律", "role": ROLE_SIGNER, "entity_side": "B",
+        "org": "宏基建设集团有限公司（授权签署人 C · 模拟签署端）",
+    },
+    {
+        "id": "acc_proxy", "username": "proxy", "password": "demo1234",
+        "display_name": "许代", "role": ROLE_SIGNER, "entity_side": "A",
+        "org": "华晟建设发展有限公司（签署代理 · 仅授权较低金额合同 · 模拟签署端）",
+    },
+    {
+        "id": "acc_admin_a", "username": "admin_a", "password": "demo1234",
+        "display_name": "郑衡", "role": ROLE_ENTITY_ADMIN, "entity_side": "A",
+        "org": "华晟建设发展有限公司（主体管理员）",
+    },
+    {
+        "id": "acc_admin_b", "username": "admin_b", "password": "demo1234",
+        "display_name": "高远", "role": ROLE_ENTITY_ADMIN, "entity_side": "B",
+        "org": "宏基建设集团有限公司（主体管理员）",
     },
 ]
 
@@ -80,6 +114,7 @@ CREATE TABLE IF NOT EXISTS accounts (
   display_name TEXT NOT NULL,
   role TEXT NOT NULL,
   org TEXT NOT NULL,
+  entity_side TEXT,
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS contracts (
@@ -241,6 +276,136 @@ CREATE TABLE IF NOT EXISTS final_contracts (
   finalized_by TEXT NOT NULL,
   finalized_at TEXT NOT NULL
 );
+
+-- ======================================================================== #
+-- 合同签署办理（本地模拟签署端；不接真实证书、不代用户操作真实签名）
+-- ======================================================================== #
+-- 主体管理员核准的授权：授权签署人、可签金额上限/事项、授权起止日（日历日 ISO）。
+CREATE TABLE IF NOT EXISTS signing_authorizations (
+  id TEXT PRIMARY KEY,
+  entity_id TEXT NOT NULL,             -- A / B（本合同抽象双方，绑定参与主体）
+  party_name TEXT NOT NULL,
+  signer_account_id TEXT NOT NULL,     -- 被核准可签名的人（必为本地模拟账号）
+  scope_kinds_json TEXT NOT NULL,      -- 可签事项类型，如 ["contract","amendment"]
+  amount_limit REAL,                   -- 可签金额上限（null=不限）；以合同变量金额从高对齐
+  amount_currency TEXT NOT NULL DEFAULT '元',
+  valid_from TEXT NOT NULL,            -- 授权起（含）日历日 YYYY-MM-DD
+  valid_to TEXT NOT NULL,              -- 授权止（含）日历日 YYYY-MM-DD
+  granted_by TEXT NOT NULL,            -- 作出核准的主体管理员账号
+  status TEXT NOT NULL DEFAULT 'active',   -- active / revoked
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+-- 必签人序列：某一签署流程要求的全部签署人（按先后"签署顺序"排序；独立副本模式下按并行组）。
+CREATE TABLE IF NOT EXISTS signing_required (
+  id TEXT PRIMARY KEY,
+  contract_id TEXT NOT NULL,
+  entity_id TEXT NOT NULL,             -- A / B
+  signer_account_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  sign_order INTEGER NOT NULL,         -- 同文签署：追加顺序 1..N；独立副本：并行序号（仍记录）
+  authorization_id TEXT NOT NULL,      -- 本签署人依凭的授权快照
+  available_day INTEGER NOT NULL DEFAULT 0,  -- 本签署人的"最早可签推进日"（由主体规则/演示场景核准）
+  created_at TEXT NOT NULL
+);
+-- 签署流程（每次"正式发起"都新开一个流程；改一字/一附件即另建文本重开新流程）
+CREATE TABLE IF NOT EXISTS signing_processes (
+  id TEXT PRIMARY KEY,
+  contract_id TEXT NOT NULL,
+  code TEXT NOT NULL,                  -- 流程编号（同合同号不证明同文，流程独立编号）
+  org_mode TEXT NOT NULL,              -- joint（同一追加签署本） / separate（独立同文副本）
+  scope_kind TEXT NOT NULL DEFAULT 'contract',  -- 本次签署事项类型（用于授权范围校验）
+  frozen_doc_json TEXT NOT NULL,       -- 冻结的完整正文（组成：条款/变量/标题/双方）
+  frozen_hash TEXT NOT NULL,           -- 冻结内容摘要（规范化 JSON 的 sha256）
+  frozen_text TEXT NOT NULL,           -- 冻结可读全文（逐人展示用）
+  frozen_clause_text_chars INTEGER NOT NULL DEFAULT 0,
+  attachment_manifest_json TEXT NOT NULL DEFAULT '[]',  -- 组成附件清单（名称+sha256）
+  status TEXT NOT NULL DEFAULT 'draft',   -- draft / open / completed / cancelled / blocked / reopened
+  current_day INTEGER NOT NULL DEFAULT 0, -- 推进日历（本流程内模拟日；由管理员推进，签署动作按此日发生）
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  opened_at TEXT,
+  completed_at TEXT,
+  cancelled_at TEXT,
+  cancelled_by TEXT,
+  cancel_reason TEXT NOT NULL DEFAULT '',
+  block_reason TEXT NOT NULL DEFAULT '',   -- 签署后权限不足 -> 交主体核查、停归档
+  completion_id TEXT,
+  supersedes_process_id TEXT,          -- 本流程取代（替换）的旧流程（改字重签）
+  source_snapshot_id TEXT              -- 冻结正文来源：双方接受的确定稿快照
+);
+-- 冻结时的逐人必签要求快照（流程内固定；事后被撤权/被换人不改历史）
+CREATE TABLE IF NOT EXISTS signing_parties (
+  id TEXT PRIMARY KEY,
+  process_id TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  signer_account_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  sign_order INTEGER NOT NULL,
+  available_day INTEGER NOT NULL DEFAULT 0,  -- 冻结时的最早可签推进日（逐人可签时间）
+  available_windows TEXT,                    -- 可选：该签署人可签的推进日窗口（JSON 列表，如 [0,5]；null=从 available_day 起任意日）
+  authorization_id TEXT NOT NULL,
+  authorization_snapshot_json TEXT NOT NULL,  -- 发起时授权的完整快照（金额/事项/起止日）
+  status TEXT NOT NULL DEFAULT 'required',    -- required / signed / waiting / withdrawn / invalid
+  signature_id TEXT,
+  note TEXT NOT NULL DEFAULT ''
+);
+-- 同文追加签署本：每个流程其正文固定，追加的只是签署动作（按 sign_order 顺序）
+CREATE TABLE IF NOT EXISTS signing_actions (
+  id TEXT PRIMARY KEY,                 -- 动作号（platform action id）
+  process_id TEXT NOT NULL,
+  contract_id TEXT NOT NULL,
+  party_id TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  signer_account_id TEXT NOT NULL,
+  action_no TEXT NOT NULL UNIQUE,      -- 签署端签发的可查询动作号
+  doc_hash TEXT NOT NULL,              -- 签署时冻结内容摘要（必须等于流程冻结摘要）
+  frozen_text_hash TEXT NOT NULL,
+  sign_seen_doc_hash TEXT NOT NULL,    -- 该签署人逐人确认时看到的全文摘要
+  sign_mode TEXT NOT NULL,             -- joint_append / separate_copy
+  copy_id TEXT,                        -- 独立副本模式：本签署人签的是哪一份副本
+  client_ref TEXT,                     -- 模拟签署端回执的客户端幂等引用
+  signed_at TEXT NOT NULL,             -- 签署时刻（真实墙钟；推进日历结合账号动作）
+  signed_day TEXT NOT NULL,            -- 签署发生的推进日历日
+  appointment_day TEXT NOT NULL,       -- 该签署人的"实际可签时间"（推进日历日）
+  signature_digest TEXT NOT NULL,      -- 模拟签名摘要（仅本地模拟；非真实证书签名）
+  status TEXT NOT NULL DEFAULT 'signed',  -- signed / void（取消流程作废但事实保留）
+  receipt_status TEXT NOT NULL DEFAULT 'returned',  -- returned（明确回执） / unknown（未知，按动作号查）
+  created_at TEXT NOT NULL
+);
+-- 独立副本模式的每份同文副本（每副本持有者 + 内容摘要 + 合格状态）
+CREATE TABLE IF NOT EXISTS signing_copies (
+  id TEXT PRIMARY KEY,
+  process_id TEXT NOT NULL,
+  copy_no INTEGER NOT NULL,
+  entity_id TEXT NOT NULL,
+  signer_account_id TEXT NOT NULL,
+  doc_hash TEXT NOT NULL,              -- 副本正文摘要（须等于流程冻结摘要才是同文）
+  attachment_manifest_hash TEXT NOT NULL,
+  content_ok INTEGER NOT NULL DEFAULT 1,   -- 0 = 内容不符（不合格，须通知重签）
+  defect_note TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'issued',   -- issued / signed / defective / superseded
+  signature_action_no TEXT,
+  created_at TEXT NOT NULL
+);
+-- 完成组成记录：仅当流程真实端内记录、当前流程、确切文字三者同时证明齐备时才生成
+CREATE TABLE IF NOT EXISTS signing_completions (
+  id TEXT PRIMARY KEY,
+  process_id TEXT NOT NULL,
+  contract_id TEXT NOT NULL,
+  org_mode TEXT NOT NULL,
+  doc_hash TEXT NOT NULL,
+  frozen_text_hash TEXT NOT NULL,
+  required_count INTEGER NOT NULL,
+  signed_count INTEGER NOT NULL,
+  completion_digest TEXT NOT NULL,     -- 组成摘要（各签署动作号 + 副本清单 + 冻结摘要）
+  copies_manifest_json TEXT NOT NULL DEFAULT '[]',  -- 独立副本模式：完整副本清单（随完成记录保存）
+  earliest_complete_day TEXT NOT NULL, -- 实际齐备的推进日历日（由真实动作产生，非预估）
+  earliest_possible_day TEXT NOT NULL, -- 该模式理论最早齐备日（对照说明用）
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 """
 
 
@@ -248,12 +413,22 @@ def init_db(seed_story: bool = True) -> None:
     conn = connect()
     try:
         conn.executescript(SCHEMA)
+        # 兼容既有库：为 accounts 表补 entity_side 列（旧库无该列时 ALTER）。
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+        if "entity_side" not in cols:
+            conn.execute("ALTER TABLE accounts ADD COLUMN entity_side TEXT")
         ts = now_iso()
         for a in ACCOUNTS_SEED:
             conn.execute(
-                "INSERT OR IGNORE INTO accounts(id,username,password,display_name,role,org,created_at) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (a["id"], a["username"], a["password"], a["display_name"], a["role"], a["org"], ts),
+                "INSERT OR IGNORE INTO accounts(id,username,password,display_name,role,org,entity_side,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (a["id"], a["username"], a["password"], a["display_name"], a["role"], a["org"],
+                 a.get("entity_side"), ts),
+            )
+            # 角色/组织/主体可能随版本调整，对种子账号保持最新（demo 账号为本地固定账号）。
+            conn.execute(
+                "UPDATE accounts SET display_name=?, role=?, org=?, entity_side=? WHERE id=?",
+                (a["display_name"], a["role"], a["org"], a.get("entity_side"), a["id"]),
             )
         if seed_story and conn.execute("SELECT COUNT(*) FROM contracts").fetchone()[0] == 0:
             from . import services  # 延迟导入避免循环

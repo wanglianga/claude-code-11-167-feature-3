@@ -110,6 +110,7 @@ export default function Editor() {
           <Button variant="secondary" onClick={openDiff}>📊 差异与受影响引用</Button>
           <Button variant="secondary" onClick={() => nav(`/contract/${cid}/review`)}>⚖️ 内部审核（法务/批准）</Button>
           <Button variant="secondary" onClick={() => nav(`/contract/${cid}/inbox`)}>📥 回稿收件</Button>
+          <Button variant="secondary" onClick={() => nav(`/contract/${cid}/signing`)}>✍️ 签署办理</Button>
           <Button variant="secondary" onClick={() => nav(`/contract/${cid}/final`)}>📜 定稿预览</Button>
           {canEdit && detail.contract.status !== 'terminated' && detail.contract.status !== 'finalized' && (
             <Button variant="danger" onClick={() => setExitOpen(true)}>退出协商</Button>

@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import services as S
+from . import signing as SG
 from .db import ACCOUNTS_SEED, PROJECT_ROOT, init_db
 from .verifier import run_one, run_verification
 
@@ -64,7 +65,8 @@ def health() -> dict[str, Any]:
 @app.get("/api/accounts")
 def accounts() -> dict[str, Any]:
     return {"accounts": [{"id": a["id"], "username": a["username"], "display_name": a["display_name"],
-                          "role": a["role"], "org": a["org"], "password_hint": "demo1234"}
+                          "role": a["role"], "org": a["org"], "entity_side": a.get("entity_side"),
+                          "password_hint": "demo1234"}
                          for a in ACCOUNTS_SEED]}
 
 
@@ -322,6 +324,137 @@ def finalize(cid: str, x_account_id: str | None = Header(default=None)) -> dict[
 @app.get("/api/contracts/{cid}/acceptances")
 def acceptances(cid: str, x_account_id: str | None = Header(default=None)) -> dict[str, Any]:
     return {"acceptances": S.list_acceptances(_actor(x_account_id), cid)}
+
+
+# --------------------------------------------------------------------------- #
+# 合同签署办理（本地模拟签署端；不接真实证书、不代用户操作真实签名）
+# --------------------------------------------------------------------------- #
+@app.get("/api/signing/my-queue")
+def signing_my_queue(x_account_id: str | None = Header(default=None)):
+    actor = _actor(x_account_id)
+    from .db import connect
+    conn = connect()
+    try:
+        return {"items": SG.my_signing_queue(conn, actor)}
+    finally:
+        conn.close()
+
+
+@app.get("/api/signing/authorizations")
+def signing_list_auth(entity_id: str | None = None, x_account_id: str | None = Header(default=None)):
+    _actor(x_account_id)
+    from .db import connect
+    conn = connect()
+    try:
+        return {"authorizations": SG.list_authorizations(conn, entity_id)}
+    finally:
+        conn.close()
+
+
+@app.post("/api/signing/authorizations")
+def signing_grant_auth(body: dict[str, Any], x_account_id: str | None = Header(default=None)):
+    return SG.grant_authorization(_actor(x_account_id), body or {})
+
+
+@app.post("/api/signing/authorizations/{aid}/revoke")
+def signing_revoke_auth(aid: str, body: dict[str, Any] | None = None,
+                        x_account_id: str | None = Header(default=None)):
+    return SG.revoke_authorization(_actor(x_account_id), aid, body or {})
+
+
+@app.post("/api/contracts/{cid}/signing/processes")
+def signing_initiate(cid: str, body: dict[str, Any], x_account_id: str | None = Header(default=None)):
+    return SG.initiate_signing(_actor(x_account_id), cid, body or {})
+
+
+@app.get("/api/contracts/{cid}/signing/processes")
+def signing_list(cid: str, x_account_id: str | None = Header(default=None)):
+    actor = _actor(x_account_id)
+    from .db import connect
+    conn = connect()
+    try:
+        return {"processes": SG.list_processes(conn, cid, actor)}
+    finally:
+        conn.close()
+
+
+@app.get("/api/signing/processes/{pid}")
+def signing_detail(pid: str, x_account_id: str | None = Header(default=None)):
+    actor = _actor(x_account_id)
+    from .db import connect
+    conn = connect()
+    try:
+        return SG.process_detail(conn, pid, actor)
+    finally:
+        conn.close()
+
+
+@app.get("/api/signing/processes/{pid}/frozen-text")
+def signing_frozen_text(pid: str, x_account_id: str | None = Header(default=None)):
+    actor = _actor(x_account_id)
+    from .db import connect
+    conn = connect()
+    try:
+        return SG.get_frozen_text_for_signer(conn, pid, actor)
+    finally:
+        conn.close()
+
+
+@app.post("/api/signing/processes/{pid}/sign")
+def signing_sign(pid: str, body: dict[str, Any], x_account_id: str | None = Header(default=None)):
+    return SG.sign(_actor(x_account_id), pid, body or {})
+
+
+@app.get("/api/signing/actions/{action_no}")
+def signing_lookup(action_no: str, x_account_id: str | None = Header(default=None)):
+    return SG.lookup_action(_actor(x_account_id), action_no)
+
+
+@app.post("/api/signing/processes/{pid}/advance")
+def signing_advance(pid: str, body: dict[str, Any] | None = None,
+                    x_account_id: str | None = Header(default=None)):
+    return SG.advance_calendar(_actor(x_account_id), pid, body or {})
+
+
+@app.post("/api/signing/processes/{pid}/copies/defective")
+def signing_copy_defective(pid: str, body: dict[str, Any],
+                           x_account_id: str | None = Header(default=None)):
+    return SG.flag_copy_defective(_actor(x_account_id), pid, body or {})
+
+
+@app.post("/api/signing/processes/{pid}/copies/reissue")
+def signing_copy_reissue(pid: str, body: dict[str, Any],
+                         x_account_id: str | None = Header(default=None)):
+    return SG.reissue_copy(_actor(x_account_id), pid, body or {})
+
+
+@app.post("/api/signing/processes/{pid}/scope-flag")
+def signing_scope_flag(pid: str, body: dict[str, Any] | None = None,
+                       x_account_id: str | None = Header(default=None)):
+    return SG.flag_scope_deficiency(_actor(x_account_id), pid, body or {})
+
+
+@app.post("/api/signing/processes/{pid}/cancel")
+def signing_cancel(pid: str, body: dict[str, Any] | None = None,
+                   x_account_id: str | None = Header(default=None)):
+    return SG.cancel_process(_actor(x_account_id), pid, body or {})
+
+
+@app.post("/api/signing/processes/{pid}/finalize")
+def signing_finalize(pid: str, x_account_id: str | None = Header(default=None)):
+    return SG.finalize_signing(_actor(x_account_id), pid)
+
+
+@app.post("/api/signing/demo-setup")
+def signing_demo_setup() -> dict[str, Any]:
+    from .db import connect
+    officer = S.get_account("acc_officer")
+    legal = S.get_account("acc_legal")
+    approver = S.get_account("acc_approver")
+    counter = S.get_account("acc_counter")
+    admin_a = S.get_account("acc_admin_a")
+    admin_b = S.get_account("acc_admin_b")
+    return SG.demo_setup(officer, legal, approver, counter, admin_a, admin_b)
 
 
 # --------------------------------------------------------------------------- #

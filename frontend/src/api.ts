@@ -132,4 +132,30 @@ export const api = {
   demoReset: () => request('POST', '/api/demo/reset', {}),
   demoVerify: () => request<any>('POST', '/api/demo/verify', {}),
   demoScenario: (name: string) => request<any>('POST', `/api/demo/scenario/${name}`, {}),
+
+  // 签署办理（本地模拟签署端）
+  mySigningQueue: () => request<{ items: any[] }>('GET', '/api/signing/my-queue'),
+  listAuthorizations: (entityId?: string) =>
+    request<{ authorizations: any[] }>('GET', `/api/signing/authorizations${entityId ? `?entity_id=${entityId}` : ''}`),
+  grantAuthorization: (body: any) => request<any>('POST', '/api/signing/authorizations', body),
+  revokeAuthorization: (aid: string, reason: string) =>
+    request<any>('POST', `/api/signing/authorizations/${aid}/revoke`, { reason }),
+  initiateSigning: (cid: string, body: any) => request<any>('POST', `/api/contracts/${cid}/signing/processes`, body),
+  listSigningProcesses: (cid: string) =>
+    request<{ processes: any[] }>('GET', `/api/contracts/${cid}/signing/processes`),
+  signingProcess: (pid: string) => request<any>('GET', `/api/signing/processes/${pid}`),
+  signingFrozenText: (pid: string) => request<any>('GET', `/api/signing/processes/${pid}/frozen-text`),
+  sign: (pid: string, body: any) => request<any>('POST', `/api/signing/processes/${pid}/sign`, body),
+  lookupAction: (actionNo: string) => request<any>('GET', `/api/signing/actions/${actionNo}`),
+  advanceCalendar: (pid: string, days: number) =>
+    request<any>('POST', `/api/signing/processes/${pid}/advance`, { days }),
+  flagCopyDefective: (pid: string, body: any) =>
+    request<any>('POST', `/api/signing/processes/${pid}/copies/defective`, body),
+  reissueCopy: (pid: string, body: any) => request<any>('POST', `/api/signing/processes/${pid}/copies/reissue`, body),
+  scopeFlag: (pid: string, reason: string) =>
+    request<any>('POST', `/api/signing/processes/${pid}/scope-flag`, { reason }),
+  cancelSigning: (pid: string, reason: string) =>
+    request<any>('POST', `/api/signing/processes/${pid}/cancel`, { reason }),
+  finalizeSigning: (pid: string) => request<any>('POST', `/api/signing/processes/${pid}/finalize`),
+  signingDemoSetup: () => request<{ contract_id: string; authorizations: string[] }>('POST', '/api/signing/demo-setup', {}),
 }

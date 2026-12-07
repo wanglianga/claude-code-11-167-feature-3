@@ -70,6 +70,12 @@ export default function Contracts() {
         {!isCounter && (
           <div className="page-actions">
             <Button variant="secondary" onClick={() => nav('/demo')}>演示与自检</Button>
+            {account?.role === 'officer' && (
+              <Button variant="secondary" onClick={async () => {
+                try { const r = await api.signingDemoSetup(); toast('已准备签署演示合同（双方已接受，授权已核准）', 'success'); nav(`/contract/${r.contract_id}/signing`) }
+                catch (e: any) { toast(e.message, 'error') }
+              }}>一键准备签署演示</Button>
+            )}
             <Button onClick={() => setCreateOpen(true)}>＋ 新建合同</Button>
           </div>
         )}
@@ -119,6 +125,7 @@ export default function Contracts() {
                   {isCounter ? '对方收件端' : '回稿收件'}
                 </Button>
                 <Button size="sm" variant="secondary" onClick={() => nav(`/contract/${c.id}/compare`)}>对照</Button>
+        {!isCounter && <Button size="sm" variant="secondary" onClick={() => nav(`/contract/${c.id}/signing`)}>签署办理</Button>}
                 <Button size="sm" variant={c.status === 'ready_to_finalize' || c.status === 'finalized' ? 'success' : 'secondary'}
                   onClick={() => nav(`/contract/${c.id}/final`)}>定稿预览</Button>
               </div>

@@ -14,6 +14,9 @@ const SCENARIO_META: { key: string; title: string; desc: string; contractPath?: 
   { key: 'leak_check', title: '演示5 内部备注泄露尝试', desc: '写入含 LEAK-MARKER 的法务私域备注；以对方账号扫描合同详情、列表、全部包载荷、原始包行、快照行与时间线，零命中；越权写法务/改条款/批准均 403。' },
   { key: 'accept_then_change', title: '演示6 同稿接受→一方再改→重置→还原→再定稿', desc: '双方接受同一 H1 进入待定稿；下载不产生接受；旧接受可还原 15 日旧稿；对方改变量后状态退回协商、旧接受被取代但事实保留；重新收敛后定稿并绑定新接受。' },
   { key: 'withdraw_exit', title: '补充 撤回与退出', desc: '未齐接受可撤回提案，已发送事实与对方回应保留，已撤回包不能被应用；任一方可退出，合同 terminated 后写操作被冻结。' },
+  { key: 'signing_flow', title: '签署① 主体授权/冻结全文/双组织齐备/代理金额', desc: '主体管理员核准授权（经办不能自列）；冻结双方同哈希接受稿全文后，A第0/B第1/C可第0或第5（须等前序取第5）追加签署本于第5日齐，独立副本C第0/A第1/B第2日于第2日齐并保留全部副本；代理仅低额授权被拒、重复回执幂等、未知回执按动作号查。' },
+  { key: 'signing_anomalies', title: '签署② 撤权/范围不足/副本混版/取消/改字另开', desc: '签前撤权不能新签、签后范围不足停归档交核查、独立副本混版单列不合格并重签且他人已签不删、取消后旧页不能签、改一字另建文本重开新流程原签不迁移。' },
+  { key: 'signing_scale', title: '签署③ 100KB 冻结正文与 300KB 副本计量', desc: '1000条×100字=100000字冻结正文；独立副本三份各100000字共重复300000字，签署记录另计；追加最终一本文书100000字。' },
 ]
 
 export default function DemoPage() {
@@ -58,11 +61,11 @@ export default function DemoPage() {
         </div>
         <div className="page-actions">
           <Button variant="secondary" onClick={() => nav('/')}>返回工作台</Button>
-          <Button onClick={runAll} disabled={running}>{running ? '正在执行 64 项检查…' : '🚀 运行全部自检（64 项）'}</Button>
+          <Button onClick={runAll} disabled={running}>{running ? '正在执行 100 项检查…' : '🚀 运行全部自检（100 项）'}</Button>
         </div>
       </div>
 
-      {running && <div className="card card-pad"><Spinner label="正在运行双路规模计量与八个场景（约数秒）…" /></div>}
+      {running && <div className="card card-pad"><Spinner label="正在运行双路规模计量与全部场景（约数秒）…" /></div>}
 
       {report && (
         <>
@@ -94,7 +97,7 @@ export default function DemoPage() {
       )}
 
       <div className="card card-pad">
-        <div className="card-title">按题目六个演示点逐个执行（会重建该场景合同）</div>
+        <div className="card-title">按场景逐个执行（会重建该场景合同）</div>
         <div className="grid gap-12">
           {SCENARIO_META.map((m) => {
             const s: ScenarioEntry | undefined = scenarioByKey.get(m.key) || single[m.key]
@@ -128,7 +131,10 @@ export default function DemoPage() {
                         <span className="check-icon check-ok">→</span>
                         <div><Button size="sm" variant="primary" onClick={() => nav(`/contract/${s.result.contract_id}/inbox`)}>打开该演示合同（对方收件端）</Button>
                           {' '}<Button size="sm" variant="secondary" onClick={() => nav(`/contract/${s.result.contract_id}/edit`)}>编辑页</Button>
+                          {' '}<Button size="sm" variant="secondary" onClick={() => nav(`/contract/${s.result.contract_id}/signing`)}>签署办理</Button>
                           {' '}<Button size="sm" variant="secondary" onClick={() => nav(`/contract/${s.result.contract_id}/final`)}>定稿/还原</Button>
+                          {s.result?.joint_process && <>{' '}<Button size="sm" variant="primary" onClick={() => nav(`/signing/${s.result.joint_process}`)}>打开追加签署流程</Button></>}
+                          {s.result?.separate_process && <>{' '}<Button size="sm" variant="secondary" onClick={() => nav(`/signing/${s.result.separate_process}`)}>打开独立副本流程</Button></>}
                         </div>
                       </div>
                     )}
@@ -143,7 +149,7 @@ export default function DemoPage() {
       <div className="card card-pad mt-16">
         <div className="card-title">命令行验证</div>
         <p style={{ fontSize: 13, lineHeight: 1.9, color: 'var(--ink-2)' }}>
-          后端进程内电池：<code className="mono">cd backend &amp;&amp; .venv/bin/python -m app.verifier</code>（当前应为 64/64）<br />
+          后端进程内电池：<code className="mono">cd backend &amp;&amp; .venv/bin/python -m app.verifier</code>（当前应为 100/100）<br />
           HTTP 端到端（含真实外部视角泄露扫描）：先启动 <code className="mono">.venv/bin/uvicorn app.main:app --port 8000</code>，再运行
           <code className="mono"> python scripts/verify_http.py</code>（当前 25/25）。<br />
           Docker 一键：<code className="mono">docker compose up --build</code>，访问 http://localhost:8000 。
